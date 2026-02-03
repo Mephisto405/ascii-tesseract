@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Tesseract</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            overflow: hidden;
+        }
+        canvas { image-rendering: pixelated; }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <script>
+        const CHAR_WIDTH = 6;
+        const CHAR_HEIGHT = 10;
+        const CAMERA_DISTANCE = 5;
+
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+
+        // Dynamic dimensions
+        let WIDTH, HEIGHT;
+        let buffer;
+
+        function initBuffer() {
+            buffer = new Array(HEIGHT);
+            for (let y = 0; y < HEIGHT; y++) {
+                buffer[y] = new Array(WIDTH);
+                for (let x = 0; x < WIDTH; x++) {
+                    buffer[y][x] = { char: ' ', depth: 0, w: 0 };
+                }
+            }
+        }
+
+        function resize() {
+            WIDTH = Math.floor(window.innerWidth / CHAR_WIDTH);
+            HEIGHT = Math.floor(window.innerHeight / CHAR_HEIGHT);
+
+            canvas.width = WIDTH * CHAR_WIDTH;
+            canvas.height = HEIGHT * CHAR_HEIGHT;
+
+            ctx.font = '9px Courier New';
+            ctx.textBaseline = 'top';
+
+            initBuffer();
+        }
+
+        // Initial resize
+        resize();
+
+        // Listen for window resize
+        window.addEventListener('resize', resize);
+
+        // Pre-generate tesseract geometry (only once)
+        const tesseract4D = [];
+        for (let i = 0; i < 16; i++) {
+            tesseract4D.push([
+                (i & 1) ? 1 : -1,
+                (i & 2) ? 1 : -1,
+                (i & 4) ? 1 : -1,
+                (i & 8) ? 1 : -1,
+            ]);
+        }
+
+        const tesseractEdges = [];
+        for (let i = 0; i < 16; i++) {
+            for (let j = i + 1; j < 16; j++) {
+                const xor = i ^ j;
+                if (xor === 1 || xor === 2 || xor === 4 || xor === 8) {
+                    tesseractEdges.push([i, j]);
+                }
+            }
+        }
+
+        // Reusable arrays for transformed vertices
+        const transformed4D = new Array(16);
+        const projected3D = new Array(16);
+        const projected2D = new Array(16);
+        for (let i = 0; i < 16; i++) {
+            transformed4D[i] = [0, 0, 0, 0];
+            projected3D[i] = [0, 0, 0];
+            projected2D[i] = [0, 0, 0];
+        }
+
+        let angleXY = 0;
+        let angleXW = 0;
+
+        function clearBuffer() {
+            for (let y = 0; y < HEIGHT; y++) {
+                for (let x = 0; x < WIDTH; x++) {
+                    buffer[y][x].char = ' ';
+                    buffer[y][x].depth = Infinity;
+                    buffer[y][x].w = 0;
+                }
+            }
+        }
+
+        function transformVertex(src, dst, aXW, aXZ, aYZ) {
+            // Rotate XW
+            const cosXW = Math.cos(aXW), sinXW = Math.sin(aXW);
+            const x1 = src[0] * cosXW - src[3] * sinXW;
+            const w1 = src[0] * sinXW + src[3] * cosXW;
+
+            // Rotate XZ
+            const cosXZ = Math.cos(aXZ), sinXZ = Math.sin(aXZ);
+            const x2 = x1 * cosXZ - src[2] * sinXZ;
+            const z2 = x1 * sinXZ + src[2] * cosXZ;
+
+            // Rotate YZ
+            const cosYZ = Math.cos(aYZ), sinYZ = Math.sin(aYZ);
+            dst[0] = x2;
+            dst[1] = src[1] * cosYZ - z2 * sinYZ;
+            dst[2] = src[1] * sinYZ + z2 * cosYZ;
+            dst[3] = w1;
+        }
+
+        function project4Dto3D(src, dst) {
+            const distance4D = 3;
+            const scale = distance4D / (distance4D - src[3]);
+            dst[0] = src[0] * scale;
+            dst[1] = src[1] * scale;
+            dst[2] = src[2] * scale;
+        }
+
+        function project3Dto2D(src, dst) {
+            const z = src[2] + CAMERA_DISTANCE;
+            // Scale based on smaller dimension to keep tesseract proportional
+            const baseScale = Math.min(WIDTH, HEIGHT) * 0.18;
+            const scale = baseScale * CAMERA_DISTANCE / z;
+            // Aspect ratio correction for 1:1 cube appearance
+            const aspectCorrection = CHAR_WIDTH / CHAR_HEIGHT;
+            dst[0] = src[0] * scale + WIDTH / 2;
+            dst[1] = -src[1] * scale * aspectCorrection + HEIGHT / 2;
+            dst[2] = z;
+        }
+
+        // Depth-based ASCII characters (near to far)
+        const depthChars = ['█', '▓', '▒', '░', '∙', '·'];
+
+        function getCharByDepth(z) {
+            // z ranges roughly from 3 to 7 (CAMERA_DISTANCE ± object size)
+            const normalized = (z - 3) / 4;  // 0 = near, 1 = far
+            const clamped = Math.max(0, Math.min(1, normalized));
+            const index = Math.floor(clamped * (depthChars.length - 1));
+            return depthChars[index];
+        }
+
+        function drawLine(x0, y0, x1, y1, z0, z1, w0, w1) {
+            const steps = Math.max(Math.abs(Math.round(x1) - Math.round(x0)), Math.abs(Math.round(y1) - Math.round(y0)), 1);
+            const dx = (x1 - x0) / steps;
+            const dy = (y1 - y0) / steps;
+            const dz = (z1 - z0) / steps;
+            const dw = (w1 - w0) / steps;
+
+            let x = x0, y = y0, z = z0, w = w0;
+            for (let i = 0; i <= steps; i++) {
+                const xi = Math.round(x);
+                const yi = Math.round(y);
+                if (xi >= 0 && xi < WIDTH && yi >= 0 && yi < HEIGHT) {
+                    if (z < buffer[yi][xi].depth) {
+                        buffer[yi][xi].char = getCharByDepth(z);
+                        buffer[yi][xi].depth = z;
+                        buffer[yi][xi].w = w;
+                    }
+                }
+                x += dx; y += dy; z += dz; w += dw;
+            }
+        }
+
+        function render() {
+            clearBuffer();
+
+            // Transform vertices
+            for (let i = 0; i < 16; i++) {
+                transformVertex(tesseract4D[i], transformed4D[i], angleXW, angleXY, 0.4);
+                project4Dto3D(transformed4D[i], projected3D[i]);
+                project3Dto2D(projected3D[i], projected2D[i]);
+            }
+
+            // Sort edges by depth
+            tesseractEdges.sort((a, b) => {
+                const avgZa = (projected2D[a[0]][2] + projected2D[a[1]][2]) / 2;
+                const avgZb = (projected2D[b[0]][2] + projected2D[b[1]][2]) / 2;
+                return avgZb - avgZa;
+            });
+
+            // Draw edges
+            for (const [i, j] of tesseractEdges) {
+                drawLine(
+                    projected2D[i][0], projected2D[i][1],
+                    projected2D[j][0], projected2D[j][1],
+                    projected2D[i][2], projected2D[j][2],
+                    transformed4D[i][3], transformed4D[j][3]
+                );
+            }
+
+            // Draw vertices
+            for (let i = 0; i < 16; i++) {
+                const xi = Math.round(projected2D[i][0]);
+                const yi = Math.round(projected2D[i][1]);
+                if (xi >= 0 && xi < WIDTH && yi >= 0 && yi < HEIGHT) {
+                    buffer[yi][xi].char = '◉';
+                    buffer[yi][xi].depth = projected2D[i][2] - 0.1;
+                    buffer[yi][xi].w = transformed4D[i][3];
+                }
+            }
+
+            // Render to canvas
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            for (let y = 0; y < HEIGHT; y++) {
+                for (let x = 0; x < WIDTH; x++) {
+                    const cell = buffer[y][x];
+                    if (cell.char !== ' ') {
+                        const normalizedDepth = Math.max(0, Math.min(1, (cell.depth - 3) / 4));
+                        const normalizedW = (cell.w + 1) / 2;
+                        const brightness = 0.3 + 0.7 * (1 - normalizedDepth) * (0.5 + 0.5 * normalizedW);
+                        const g = Math.round(255 * brightness);
+                        ctx.fillStyle = `rgb(0,${g},${g})`;
+                        ctx.fillText(cell.char, x * CHAR_WIDTH, y * CHAR_HEIGHT);
+                    }
+                }
+            }
+
+            angleXY += 0.006;
+            angleXW += 0.018;
+
+            requestAnimationFrame(render);
+        }
+
+        requestAnimationFrame(render);
+    </script>
+</body>
+</html>
